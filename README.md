@@ -29,7 +29,7 @@ Directories listed in `KEEP_VAR_CACHE_DIRS` (default `lightdm`) are recreated on
 ### Persistent Caches (Always on Disk)
 
 Essential caches bind-mounted from `/persist` to survive reboots:
-* System: `/var/cache/pacman` and `/var/cache/xbps`, whichever exist on disk or are already in `/persist`
+* System: `/var/cache/pacman`, `/var/cache/xbps` and `/var/cache/dnscrypt-proxy`, whichever exist on disk or are already in `/persist`. dnscrypt-proxy keeps its resolver lists there, so it can start from them without first reaching the network
 * User: `paru`, `nvidia`, `mesa_shader_cache`, `mesa_shader_cache_db`
 * Migrated automatically on first run with `mv`. With `/persist` on the same filesystem that's a rename, so even a multi-GB package cache moves instantly
 
@@ -162,7 +162,7 @@ EXCLUDED_FROM_OVERLAY=(           # Bound from disk over the overlay, never in R
 
 **Persistent system caches:**
 ```bash
-BIND_MOUNTED_VAR_CACHE=(pacman xbps)
+BIND_MOUNTED_VAR_CACHE=(pacman xbps dnscrypt-proxy)
 ```
 
 **Persistent user caches:**
