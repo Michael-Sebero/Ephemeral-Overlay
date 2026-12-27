@@ -104,6 +104,7 @@ SUPERVISOR_FROZEN=()
 DEADMAN_PID=""
 MEM_LOW=0
 CLEANUP_DONE=0
+SIGNALED=0
 PRUNED=0
 CACHE_OWNER=""
 KEPT_SIG=""
@@ -155,15 +156,26 @@ valid_dir() {
 }
 
 validate_config() {
-    local -a keep=()
+    local -a keep=() usable=()
     local d o bad
     for d in "${OVERLAY_DIRS[@]}"; do
         if ! valid_dir "$d"; then
             log "ERROR: ignoring OVERLAY_DIRS entry '$d' (needs an absolute path without a trailing slash, '.', '..', commas, colons, backslashes or whitespace)"
             continue
         fi
+        bad=""
+        for o in "$LOWER_ROOT" "$OVERLAY_BASE" "$RUN_DIR" /run "$PERSIST_ROOT"; do
+            [[ $o/ == "$d"/* ]] && bad=$o
+        done
+        if [ -n "$bad" ]; then
+            log "ERROR: ignoring OVERLAY_DIRS entry $d (it contains $bad, which the daemon needs to reach the disk)"
+            continue
+        fi
+        usable+=("$d")
+    done
+    for d in "${usable[@]}"; do
         bad=0
-        for o in "${OVERLAY_DIRS[@]}" "${keep[@]}"; do
+        for o in "${usable[@]}"; do
             [[ $d == "$o"/* ]] && bad=1
         done
         for o in "${keep[@]}"; do
@@ -222,12 +234,23 @@ track() {
     printf '%s\t%s\t%s\n' "$1" "$2" "${3:--}" >> "$MOUNTS_FILE"
 }
 
+add_exclude() {
+    local e
+    for e in "${EXCLUDED_FROM_OVERLAY[@]}"; do
+        [ "$e" = "$1" ] && return 0
+    done
+    EXCLUDED_FROM_OVERLAY+=("$1")
+}
+
 load_active() {
     local k t _
     ACTIVE=()
     [ -f "$MOUNTS_FILE" ] || return 0
     while IFS=$'\t' read -r k t _; do
-        [ "$k" = overlay ] && ACTIVE+=("$t")
+        case $k in
+            overlay) ACTIVE+=("$t") ;;
+            exclude) add_exclude "$t" ;;
+        esac
     done < "$MOUNTS_FILE"
 }
 
@@ -281,7 +304,7 @@ migrate_to_persist() {
     for d in "$@"; do
         src="$PERSIST_ROOT$parent/$d"
         dest="$parent/$d"
-        if [ ! -d "$dest" ] || [ -e "$src" ]; then
+        if [ -L "$dest" ] || [ ! -d "$dest" ] || [ -e "$src" ]; then
             continue
         fi
         contents=("$dest"/* "$dest"/.[!.]* "$dest"/..?*)
@@ -307,6 +330,10 @@ bind_persist_dirs() {
     for d in "$@"; do
         src="$PERSIST_ROOT$parent/$d"
         dest="$parent/$d"
+        if [ -L "$src" ] || [ -L "$dest" ]; then
+            log "WARNING: $src or $dest is a symlink, not bind-mounting it"
+            continue
+        fi
         mkdir -p -- "$src" "$dest" || continue
         if mountpoint -q -- "$dest"; then
             log "$dest is already a mountpoint, skipping bind"
@@ -335,7 +362,12 @@ load_human_homes() {
     done < <(getent passwd)
 }
 
+# Users control what is below their home, so root must not follow symlinks there.
 prepare_cache_dir() {
+    if [ -L "$1/.cache" ]; then
+        log "WARNING: $1/.cache is a symlink, leaving it alone"
+        return 1
+    fi
     CACHE_OWNER=$(stat -c '%u:%g' -- "$1" 2>/dev/null) || return 1
     [ -d "$1/.cache" ] && return 0
     mkdir -p -- "$1/.cache" && chown "$CACHE_OWNER" "$1/.cache" && chmod 0700 "$1/.cache"
@@ -344,7 +376,9 @@ prepare_cache_dir() {
 fix_cache_owner() {
     local sub cur
     for sub in "${BIND_MOUNTED_USER_CACHE[@]}"; do
-        [ -d "$1/$sub" ] || continue
+        if [ -L "$1/$sub" ] || [ ! -d "$1/$sub" ]; then
+            continue
+        fi
         cur=$(stat -c '%u:%g' -- "$1/$sub" 2>/dev/null)
         [ "$cur" = "$CACHE_OWNER" ] || chown -R "$CACHE_OWNER" "$1/$sub"
     done
@@ -361,7 +395,7 @@ mount_user_caches() {
             continue
         fi
         migrate_to_persist "$cache" "${BIND_MOUNTED_USER_CACHE[@]}"
-        if ! mount_tmpfs "$cache" "$USER_CACHE_SIZE" 0700 "uid=${CACHE_OWNER%:*},gid=${CACHE_OWNER#*:}"; then
+        if ! mount_tmpfs "$cache" "$USER_CACHE_SIZE" 0700 "uid=${CACHE_OWNER%:*},gid=${CACHE_OWNER#*:},nosuid,nodev"; then
             log "ERROR: tmpfs for ${HOME_USERS[i]}'s cache failed, leaving $cache on disk"
             continue
         fi
@@ -387,6 +421,7 @@ bind_user_cache_persist_dirs() {
 x_server_running() {
     local f pid
     for f in /tmp/.X*-lock; do
+        [ -f "$f" ] || continue
         { read -r pid < "$f"; } 2>/dev/null || continue
         [[ $pid =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ] && return 0
     done
@@ -429,9 +464,9 @@ start_tmpfs_mounts() {
     fi
 
     if [ "$skip_tmp" -eq 0 ]; then
-        mount_tmpfs /tmp "$TMP_SIZE" 1777 || log "WARNING: /tmp stays on disk"
+        mount_tmpfs /tmp "$TMP_SIZE" 1777 nosuid,nodev || log "WARNING: /tmp stays on disk"
     fi
-    mount_tmpfs /var/tmp "$VAR_TMP_SIZE" 1777 || log "WARNING: /var/tmp stays on disk"
+    mount_tmpfs /var/tmp "$VAR_TMP_SIZE" 1777 nosuid,nodev || log "WARNING: /var/tmp stays on disk"
 
     for d in "${BIND_MOUNTED_VAR_CACHE[@]}"; do
         if [ -d "/var/cache/$d" ] || [ -d "$PERSIST_ROOT/var/cache/$d" ]; then
@@ -509,9 +544,9 @@ st_dev_of() {
 }
 
 cleanup_stale_files() {
-    local -a roots=() skip=() keys=() paths=() doomed=()
+    local -a roots=() skip=() stale=() keys=() keep=()
     local -A devs=()
-    local d mp rec key sig="" kept="" decs="" hexes="" hex i
+    local d mp key cutoff sig="" kept="" decs="" hexes="" hex doomed=0 gone
     load_mount_table
     for d in /tmp /var/tmp /var/cache; do
         [ "${MT_FSTYPE[$d]:-}" = tmpfs ] && roots+=("$d")
@@ -524,14 +559,15 @@ cleanup_stale_files() {
         skip+=(! -name "$d")
     done
 
-    while IFS= read -r -d '' rec; do
-        key=${rec%% *}
+    # ctime as well as mtime: tar, cp -p and git hand new files old mtimes.
+    # A fixed cutoff makes the delete pass below match only what this scan saw.
+    cutoff=@$((EPOCHSECONDS - STALE_MINUTES * 60))
+    stale=("${roots[@]}" -xdev -mindepth 1 -type f ! -newermt "$cutoff" ! -newerct "$cutoff" "${skip[@]}")
+    while IFS= read -r key; do
         keys+=("$key")
-        paths+=("${rec#* }")
         devs[${key%%:*}]=1
         sig+=" $key"
-    done < <("${FIND[@]}" "${roots[@]}" -xdev -mindepth 1 -type f -mmin +"$STALE_MINUTES" "${skip[@]}" \
-        -printf '%D:%i %p\0' 2>/dev/null)
+    done < <("${FIND[@]}" "${stale[@]}" -printf '%D:%i\n' 2>/dev/null)
     if [ ${#keys[@]} -eq 0 ]; then
         KEPT_SIG=""
         return 0
@@ -560,18 +596,21 @@ cleanup_stale_files() {
         return 0
     fi
     INUSE_WARNED=0
-    for i in "${!keys[@]}"; do
-        if [ -n "${INUSE_SET[${keys[i]}]+x}" ]; then
-            kept+=" ${keys[i]}"
+    for key in "${keys[@]}"; do
+        if [ -n "${INUSE_SET[$key]+x}" ]; then
+            kept+=" $key"
+            keep+=(! -inum "${key#*:}")
         else
-            doomed+=("${paths[i]}")
+            doomed=$((doomed + 1))
         fi
     done
     KEPT_SIG=$kept
     KEPT_AT=$SECONDS
-    [ ${#doomed[@]} -gt 0 ] || return 0
-    printf '%s\0' "${doomed[@]}" | xargs -0 -r rm -f --
-    log "Deleted ${#doomed[@]} unopened file(s) older than ${STALE_MINUTES}m from tmpfs"
+    [ "$doomed" -gt 0 ] || return 0
+    # find -delete, not rm with the paths found above: users can swap a
+    # directory in /tmp for a symlink and have root delete files elsewhere.
+    gone=$("${FIND[@]}" "${stale[@]}" "${keep[@]}" -delete -printf x 2>/dev/null)
+    [ -z "$gone" ] || log "Deleted ${#gone} unopened file(s) older than ${STALE_MINUTES}m from tmpfs"
 }
 
 check_memory_pressure() {
@@ -593,10 +632,14 @@ check_memory_pressure() {
     fi
 }
 
+mark_dirty() {
+    printf 'x\n' >> "$RUN_DIR/dirty${1//\//_}"
+}
+
 start_watcher() {
     local id=${1//\//_}
     local -a excl=()
-    printf 'x\n' >> "$RUN_DIR/dirty$id"
+    mark_dirty "$1"
     [ "$HAVE_INOTIFY" -eq 1 ] || return 0
     # The daemon's own log lines must not mark their directory dirty, or
     # every "Synced /var/log" line would trigger the next sync, forever. The
@@ -789,6 +832,13 @@ sync_dir() {
     fi
     LOWER_REAL=$(realpath -e -- "$lower") || return 1
     collect_skips "$dir"
+    if [ "$mode" = detached ]; then
+        # The directory is live on disk again: what changed there since wins.
+        while IFS= read -r -d '' rel; do
+            SKIPS+=("$rel")
+            SKIP_SET[$rel]=1
+        done < <("${FIND[@]}" "$lower" -xdev ! -type d -newercm "$RUN_DIR/unmounting" -printf '%P\0' 2>/dev/null)
+    fi
     for rel in "${SKIPS[@]}"; do
         rsync_literal "/$rel"
         excl+=("--exclude=$REPLY")
@@ -802,7 +852,9 @@ sync_dir() {
         prune_whiteouts "$lower" "$dir"
     fi
 
-    out=$("${RSYNC[@]}" -aAXH --numeric-ids --force --no-devices --filter='-x trusted.overlay.*' \
+    # Window -1 compares nanoseconds. By default rsync misses a same-size
+    # rewrite within the same second as the version already on disk.
+    out=$("${RSYNC[@]}" -aAXH --modify-window=-1 --numeric-ids --force --no-devices --filter='-x trusted.overlay.*' \
         "${excl[@]}" --out-format='%n' -- "$upper/" "$lower/" 2>&1)
     rc=$?
     [ ${#DEVICES[@]} -gt 0 ] && copy_devices "$upper" "$lower"
@@ -822,6 +874,7 @@ sync_dir() {
             *) n=$((n + 1)) ;;
         esac
     done
+    [ "$mode" = detached ] && [ $((n + PRUNED)) -eq 0 ] && return 0
     log "Synced $dir: $n item(s) written, $PRUNED removed"
 }
 
@@ -834,18 +887,24 @@ sync_overlays() {
             return 1
         fi
         for dir in "$@"; do
+            [ "$SIGNALED" -eq 0 ] || break
             in_active "$dir" || continue
-            if [ "$want" = dirty ] && ! take_dirty "$dir"; then
-                continue
+            if [ "$want" = dirty ]; then
+                take_dirty "$dir" || continue
+            else
+                : > "$RUN_DIR/dirty${dir//\//_}"
             fi
-            sync_dir "$dir" live || rc=1
+            if ! sync_dir "$dir" live; then
+                rc=1
+                mark_dirty "$dir"
+            fi
         done
     } 7> "$SYNC_LOCK" || rc=1
     return "$rc"
 }
 
 protect_init_dirs() {
-    local o d e known has_etc=0
+    local o d has_etc=0
     local -a added=()
     INIT_PROTECT_ACTIVE=0
     pgrep -x runsvdir >/dev/null 2>&1 || return 0
@@ -857,11 +916,7 @@ protect_init_dirs() {
         if [ ! -d "$d" ] || [ -L "$d" ]; then
             continue
         fi
-        known=0
-        for e in "${EXCLUDED_FROM_OVERLAY[@]}"; do
-            [ "$e" = "$d" ] && known=1
-        done
-        [ "$known" -eq 1 ] || EXCLUDED_FROM_OVERLAY+=("$d")
+        add_exclude "$d"
         added+=("$d")
     done
     if [ ${#added[@]} -gt 0 ]; then
@@ -880,7 +935,7 @@ freeze_supervisors() {
     esac
     mapfile -t pids < <(pgrep -x runsvdir 2>/dev/null)
     [ ${#pids[@]} -gt 0 ] || return 0
-    ( sleep 3; kill -CONT "${pids[@]}" 2>/dev/null ) >/dev/null 2>&1 9>&- &
+    ( sleep 3; kill -CONT "${pids[@]}" 2>/dev/null ) >/dev/null 2>&1 7>&- 9>&- &
     DEADMAN_PID=$!
     kill -STOP "${pids[@]}" 2>/dev/null && SUPERVISOR_FROZEN=("${pids[@]}")
 }
@@ -903,8 +958,6 @@ apply_overlay_excludes() {
         [[ $e == "$dir"/* ]] || continue
         if [ ! -e "$LOWER_ROOT$e" ]; then
             log "$e not found, skipping overlay exclusion"
-        elif mountpoint -q -- "$e"; then
-            log "$e is already a mountpoint, skipping overlay exclusion"
         elif bind_mount "$LOWER_ROOT$e" "$e" exclude "$dir"; then
             log "Excluded $e from the RAM overlay (bound to disk)"
         else
@@ -930,11 +983,31 @@ create_overlay_base() {
     return 1
 }
 
+# The overlay would hide anything mounted below $dir. Keep a handle on each
+# such mount in the lower tree and let apply_overlay_excludes bind it back.
+carry_submounts() {
+    local dir=$1 mp
+    local -a subs=()
+    load_mount_table
+    for mp in "${!MT_FSTYPE[@]}"; do
+        [[ $mp == "$dir"/* ]] && subs+=("$mp")
+    done
+    [ ${#subs[@]} -gt 0 ] || return 0
+    while IFS= read -r -d '' mp; do
+        bind_mount "$mp" "$LOWER_ROOT$mp" lower "$dir" && mount --make-private "$LOWER_ROOT$mp" || return 1
+        add_exclude "$mp"
+    done < <(printf '%s\0' "${subs[@]}" | sort -z)
+}
+
+release_lower() {
+    umount -R "$1" 2>/dev/null || umount -l "$1" 2>/dev/null || log "ERROR: could not unmount $1"
+}
+
 mount_overlay_dir() {
     local dir=$1
     local upper="$OVERLAY_BASE/upper$dir" work="$OVERLAY_BASE/work$dir" lower="$LOWER_ROOT$dir"
-    local opts="" ok=0
-    if [ "$(findmnt -n -o FSTYPE --target "$dir" 2>/dev/null)" = overlay ]; then
+    local opts="" ok=0 err=""
+    if [ "$(findmnt -n -o FSTYPE --mountpoint "$dir" 2>/dev/null)" = overlay ]; then
         log "ERROR: $dir already has an overlay this daemon did not mount, skipping it"
         return 1
     fi
@@ -947,21 +1020,28 @@ mount_overlay_dir() {
         log "ERROR: failed to bind-mount $dir -> $lower"
         return 1
     fi
+    # With shared propagation (systemd's default) the overlay would also
+    # appear on top of $lower and every sync would write back into RAM.
+    if ! mount --make-private "$lower" || ! carry_submounts "$dir"; then
+        release_lower "$lower"
+        log "ERROR: could not prepare $lower, writes to $dir go straight to disk"
+        return 1
+    fi
     "${RSYNC[@]}" -aAX --numeric-ids --filter='-x trusted.overlay.*' --exclude='/*' -- "$lower/" "$upper/" 2>/dev/null \
         || log "WARNING: could not copy owner/mode of $dir to its upper layer"
 
     freeze_supervisors "$dir"
     for opts in "${OVERLAY_MOUNT_OPTS[@]}"; do
-        if mount -t overlay "ramoverlay${dir//\//_}" \
-            -o "lowerdir=$lower,upperdir=$upper,workdir=$work${opts:+,$opts},noatime" "$dir" 2>/dev/null; then
+        if err=$(mount -t overlay "ramoverlay${dir//\//_}" \
+            -o "lowerdir=$lower,upperdir=$upper,workdir=$work${opts:+,$opts},noatime" "$dir" 2>&1); then
             ok=1
             break
         fi
     done
     if [ "$ok" -eq 0 ]; then
         thaw_supervisors
-        umount_path "$lower"
-        log "ERROR: overlay mount on $dir failed, writes go straight to disk"
+        release_lower "$lower"
+        log "ERROR: overlay mount on $dir failed, writes go straight to disk (${err//$'\n'/; })"
         return 1
     fi
     track overlay "$dir" "$dir"
@@ -1002,15 +1082,17 @@ stop_overlay() {
                     umount_path "$t" || rc=1
                     ;;
                 overlay)
+                    is_our_overlay "$t" || continue
                     freeze_supervisors "$o"
+                    : > "$RUN_DIR/unmounting"
                     umount_path "$t"
                     r=$?
                     thaw_supervisors
-                    if [ "$r" -eq 2 ]; then
-                        log "Re-syncing $t from RAM after the lazy detach"
-                        sync_dir "$t" detached || rc=1
-                    elif [ "$r" -ne 0 ]; then
+                    # Picks up writes made since the live sync above
+                    if [ "$r" -eq 1 ]; then
                         rc=1
+                    else
+                        sync_dir "$t" detached || rc=1
                     fi
                     ;;
                 *)
@@ -1022,7 +1104,7 @@ stop_overlay() {
         thaw_supervisors
     } 7> "$SYNC_LOCK"
 
-    rm -f -- "$MOUNTS_FILE" "$STATE_FILE" "$RUN_DIR"/dirty*
+    rm -f -- "$MOUNTS_FILE" "$STATE_FILE" "$RUN_DIR"/dirty* "$RUN_DIR/unmounting"
     sync
     log "RAM overlay system stopped - RAM freed"
     cp -f -- "$LOG_FILE" "${LOG_FILE%.log}.last.log" 2>/dev/null && : > "$LOG_FILE"
@@ -1052,9 +1134,6 @@ adopt_existing() {
 
 start_overlay() {
     local dir failed=0 state=active
-    if [ -s "$MOUNTS_FILE" ] && adopt_existing; then
-        return 0
-    fi
     log "Starting unified RAM overlay system..."
     KEPT_SIG=""
     protect_init_dirs
@@ -1116,12 +1195,22 @@ count_session_users() {
                     UID=*) uid=${line#UID=} ;;
                 esac
             done < "$f"
-            if [ "$cls" = user ] || { [ -z "$cls" ] && [ "${uid:-0}" -ge "$MIN_HUMAN_UID" ] 2>/dev/null; }; then
+            if [[ $cls == user || $cls == user-early || $cls == user-light || $cls == user-early-light ]] || { [ -z "$cls" ] && [ "${uid:-0}" -ge "$MIN_HUMAN_UID" ] 2>/dev/null; }; then
                 n=$((n + 1))
             fi
         done
     done
     REPLY=$n
+}
+
+# A crashed server leaves its socket file behind, which must not pass for a
+# login. Matches on the file name only: a server may bind via another path.
+socket_bound() {
+    local _ path
+    while read -r _ _ _ _ _ _ _ path; do
+        [[ $path == */"${1##*/}" ]] && return 0
+    done < /proc/net/unix
+    return 1
 }
 
 count_x11_users() {
@@ -1131,9 +1220,9 @@ count_x11_users() {
         [ -S "$s" ] && socks+=("$s")
     done
     if [ ${#socks[@]} -gt 0 ]; then
-        while read -r uid; do
-            [ "$uid" -ge "$MIN_HUMAN_UID" ] 2>/dev/null && n=$((n + 1))
-        done < <(stat -c '%u' -- "${socks[@]}" 2>/dev/null)
+        while read -r uid s; do
+            [ "$uid" -ge "$MIN_HUMAN_UID" ] 2>/dev/null && socket_bound "$s" && n=$((n + 1))
+        done < <(stat -c '%u %n' -- "${socks[@]}" 2>/dev/null)
     fi
     REPLY=$n
 }
@@ -1144,7 +1233,7 @@ count_wayland_users() {
         [ -S "$w" ] || continue
         uid=${w#/run/user/}
         uid=${uid%%/*}
-        [ "$uid" -ge "$MIN_HUMAN_UID" ] && n=$((n + 1))
+        [ "$uid" -ge "$MIN_HUMAN_UID" ] && socket_bound "$w" && n=$((n + 1))
     done
     REPLY=$n
 }
@@ -1239,11 +1328,11 @@ session_loop() {
             cleanup_stale_files
             check_memory_pressure
             ensure_watchers
-            sync_overlays dirty "${EAGER_SYNC_DIRS[@]}" || log "WARNING: eager sync reported failures"
+            defer_signals sync_overlays dirty "${EAGER_SYNC_DIRS[@]}" || log "WARNING: eager sync reported failures"
         fi
         if [ "$SYNC_INTERVAL" -gt 0 ] && [ "$now" -ge "$next_sync" ]; then
             next_sync=$((now + SYNC_INTERVAL))
-            sync_overlays dirty "${OVERLAY_DIRS[@]}" || log "WARNING: periodic sync reported failures"
+            defer_signals sync_overlays dirty "${OVERLAY_DIRS[@]}" || log "WARNING: periodic sync reported failures"
         fi
         if users_present; then
             [ "$seen_human" -eq 1 ] || log "First user login since the overlay started"
@@ -1265,10 +1354,25 @@ shutdown_cleanup() {
     CLEANUP_DONE=1
     thaw_supervisors
     log "Shutdown/reboot signal received - syncing all changes to disk..."
-    stop_overlay
+    if stop_overlay; then
+        log "Shutdown sync complete - exiting"
+    else
+        log "ERROR: shutdown sync finished with errors - exiting"
+    fi
     rm -f -- "$DAEMON_PIDFILE"
-    log "Shutdown sync complete - exiting"
     exit 0
+}
+
+# A trap that fired inside a sync would wait on the sync lock its own process
+# holds; one that fired inside a mount would leave that mount unrecorded.
+defer_signals() {
+    local rc
+    trap 'SIGNALED=1' TERM INT HUP
+    "$@"
+    rc=$?
+    trap shutdown_cleanup TERM INT HUP
+    [ "$SIGNALED" -eq 0 ] || shutdown_cleanup
+    return "$rc"
 }
 
 cli_status() {
@@ -1314,7 +1418,7 @@ cli_sync() {
 }
 
 cli_scrub() {
-    local dir base maj min path line f n=0 x=0 attr=0
+    local dir base maj min path line f n=0 x=0 attr=0 bad=0
     check_root || exit 1
     mkdir -p -- "$RUN_DIR" || exit 1
     command -v getfattr >/dev/null 2>&1 && command -v setfattr >/dev/null 2>&1 && attr=1
@@ -1326,6 +1430,7 @@ cli_scrub() {
                 base=$LOWER_ROOT$dir
                 if ! mountpoint -q -- "$base"; then
                     echo "FAIL: $dir is overlaid but $base is not mounted"
+                    bad=1
                     continue
                 fi
             fi
@@ -1335,6 +1440,8 @@ cli_scrub() {
                 if rm -f -- "$path"; then
                     n=$((n + 1))
                     echo "REMOVED  $dir${path#"$base"}"
+                else
+                    bad=1
                 fi
             done < <("${FIND[@]}" "$base" -xdev -type c -exec stat -c '%t:%T:%n' -- {} + 2>/dev/null)
             [ "$attr" -eq 1 ] || continue
@@ -1349,6 +1456,8 @@ cli_scrub() {
                         if setfattr -h -x "$line" "$f"; then
                             x=$((x + 1))
                             echo "CLEARED  $line on $dir${f#"$base"}"
+                        else
+                            bad=1
                         fi
                         ;;
                 esac
@@ -1356,6 +1465,10 @@ cli_scrub() {
         done
     } 7> "$SYNC_LOCK"
     [ "$attr" -eq 1 ] || echo "NOTE: getfattr/setfattr not installed, overlay xattrs were not checked"
+    if [ "$bad" -eq 1 ]; then
+        echo "FAIL: incomplete, $n whiteout node(s) removed, $x overlay xattr(s) cleared"
+        exit 1
+    fi
     echo "PASS: $n whiteout node(s) removed, $x overlay xattr(s) cleared"
     exit 0
 }
@@ -1372,6 +1485,7 @@ cli_log() {
 }
 
 main() {
+    local cmd
     init_paths
     validate_config
     case "${1:-}" in
@@ -1392,6 +1506,11 @@ main() {
     esac
 
     check_root || exit 1
+    for cmd in flock findmnt mountpoint; do
+        command -v "$cmd" >/dev/null 2>&1 && continue
+        echo "FAIL: $cmd (util-linux) not found in PATH ($PATH)" >&2
+        exit 1
+    done
     mkdir -p -- "$RUN_DIR" "${LOG_FILE%/*}" || exit 1
     chmod 0700 "$RUN_DIR"
     exec 9> "$DAEMON_LOCK"
@@ -1412,22 +1531,18 @@ main() {
     else
         log "libmimalloc.so not found: rsync, find and inotifywait use the default allocator"
     fi
-    if [ -s "$MOUNTS_FILE" ]; then
-        load_active
-        log "Found mounts from a previous instance, syncing them now"
-        sync_overlays all "${ACTIVE[@]}" || log "WARNING: sync of leftover overlays reported failures"
-    fi
 
     while :; do
-        wait_for_login
-        if ! start_overlay; then
-            snooze 5
-            continue
+        if [ -s "$MOUNTS_FILE" ] && defer_signals adopt_existing; then
+            START_TRIGGER=adopted
+        else
+            wait_for_login
+            defer_signals start_overlay
         fi
         session_loop
         log "All users logged out - stopping the overlay"
         snooze 2
-        stop_overlay || log "ERROR: issues while stopping the overlay"
+        defer_signals stop_overlay || log "ERROR: issues while stopping the overlay"
         log "System ready for next login cycle"
         snooze 5
     done
